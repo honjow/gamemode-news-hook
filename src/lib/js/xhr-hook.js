@@ -200,11 +200,20 @@
 
     window.__skTargetGids = {};
     window.__skTargetCount = 0;
+    var anchorGidForSlots = null;
+    var anchorTimeForSlots = 0;
+    var observedAnchorEvents = Object.create(null);
+    var anchorSlots = Object.create(null);
+    // Keep track of the latest response for each rendered Steam event within
+    // this context, without using rendering state for either allocator.
+    var renderedMode = Object.create(null);
     window.__skOrderLocked = false;
 
     // open override: tag matching requests / 重写 open：标记需拦截的请求
     XMLHttpRequest.prototype.open = function(method, url) {
         this.__skUrl = String(url);
+        var anchorMatch = this.__skUrl.match(/[?&]gidevent=([0-9]+)(?:[&#]|$)/);
+        this.__skAnchorGid = anchorMatch ? anchorMatch[1] : null;
         this.__skGen = window.__skGen;
         this.__skTarget = (
             this.__skUrl.indexOf('ajaxgetadjacentpartnerevents') !== -1 &&
@@ -218,38 +227,84 @@
     };
 
     // doReplace: core replacement logic / 核心：将响应中的目标活动替换为社区公告
-    function doReplace(rawText) {
+    function doReplace(rawText, anchorGid) {
         try {
             var orig = JSON.parse(rawText);
             var ours = window.__skOurEvents;
             if (window.__skGen !== GEN || !orig.events || !ours || !ours.length) return rawText;
 
-            // Build set of ours indices already assigned in this response
-            var usedIdx = {};
-            for (var i = 0; i < orig.events.length; i++) {
-                var entry = window.__skTargetGids[String(orig.events[i].gid)];
-                if (entry) usedIdx[entry.idx] = true;
+            // Steam's settings page requests events around the selected event.
+            // That event can be an older Valve release while our feed has a
+            // newer release. Keep the selected card on our newest announcement.
+            var anchorEvent = null;
+            if (anchorGid) for (var ai = 0; ai < orig.events.length; ai++) {
+                if (String(orig.events[ai].gid) === anchorGid) {
+                    anchorEvent = orig.events[ai];
+                    break;
+                }
+            }
+            if (anchorEvent && (anchorGidForSlots !== anchorGid ||
+                anchorTimeForSlots !== (anchorEvent.rtime32_start_time || 0))) {
+                anchorGidForSlots = anchorGid;
+                anchorTimeForSlots = anchorEvent.rtime32_start_time || 0;
+                observedAnchorEvents = Object.create(null);
             }
 
-            for (var i = 0; i < orig.events.length && window.__skTargetCount < ours.length; i++) {
-                var g = String(orig.events[i].gid);
-                if (!window.__skTargetGids[g]) {
-                    var rank = window.__skValveRank[g];
-                    var idx = -1;
-                    if (rank !== undefined && rank < ours.length && !usedIdx[rank]) {
-                        idx = rank;
-                    } else {
-                        for (var fi = 0; fi < ours.length; fi++) {
-                            if (!usedIdx[fi]) { idx = fi; break; }
+            var slots = window.__skTargetGids;
+            if (anchorGid) {
+                // A partial response for an unidentified anchor is not an
+                // ordinary request. Preserve it until the anchor is known.
+                if (anchorGidForSlots !== anchorGid || !anchorTimeForSlots) return rawText;
+                // Rebuild from all observed events at or before the selected
+                // event. Absolute Valve ranks include newer events, so they
+                // cannot index the announcement list in this view.
+                for (var i = 0; i < orig.events.length; i++) {
+                    var candidate = orig.events[i];
+                    var candidateTime = candidate.rtime32_start_time || 0;
+                    if (candidateTime && candidateTime <= anchorTimeForSlots)
+                        observedAnchorEvents[String(candidate.gid)] = candidateTime;
+                }
+                var older = Object.keys(observedAnchorEvents).filter(function(g) {
+                    return g !== anchorGid;
+                });
+                older.sort(function(a, b) {
+                    return observedAnchorEvents[b] - observedAnchorEvents[a]
+                        || (a < b ? -1 : a > b ? 1 : 0);
+                });
+                anchorSlots = Object.create(null);
+                anchorSlots[anchorGid] = {idx: 0, time: anchorTimeForSlots};
+                for (var oi = 0; oi < older.length && oi + 1 < ours.length; oi++)
+                    anchorSlots[older[oi]] = {
+                        idx: oi + 1, time: observedAnchorEvents[older[oi]]
+                    };
+                slots = anchorSlots;
+            } else {
+                // Retain the original absolute-rank behavior for unanchored requests.
+                var usedIdx = {};
+                for (var i = 0; i < orig.events.length; i++) {
+                    var entry = window.__skTargetGids[String(orig.events[i].gid)];
+                    if (entry) usedIdx[entry.idx] = true;
+                }
+                for (var i = 0; i < orig.events.length && window.__skTargetCount < ours.length; i++) {
+                    var g = String(orig.events[i].gid);
+                    if (!window.__skTargetGids[g]) {
+                        var rank = window.__skValveRank[g];
+                        var idx = -1;
+                        if (rank !== undefined && rank < ours.length && !usedIdx[rank]) {
+                            idx = rank;
+                        } else {
+                            for (var fi = 0; fi < ours.length; fi++) {
+                                if (!usedIdx[fi]) { idx = fi; break; }
+                            }
                         }
-                    }
-                    if (idx >= 0 && idx < ours.length) {
-                        window.__skTargetGids[g] = {
-                            idx: idx,
-                            time: orig.events[i].rtime32_start_time || 0
-                        };
-                        usedIdx[idx] = true;
-                        window.__skTargetCount++;
+                        if (idx >= 0 && idx < ours.length) {
+                            window.__skTargetGids[g] = {
+                                idx: idx,
+                                time: orig.events[i].rtime32_start_time || 0
+                            };
+                            usedIdx[idx] = true;
+                            window.__skTargetCount++;
+                        }
                     }
                 }
             }
@@ -263,7 +318,8 @@
             var replaced = 0;
             for (var i = 0; i < orig.events.length; i++) {
                 var gid = String(orig.events[i].gid);
-                var entry = window.__skTargetGids[gid];
+                var entry = slots[gid];
+                renderedMode[gid] = entry ? (anchorGid ? 'anchor' : 'rank') : 'native';
                 if (!entry) continue;
 
                 var o = orig.events[i];
@@ -323,7 +379,7 @@
             if (cacheReady) return cached;
             cacheReady = true;
             var raw = origGetter_rt.get.call(self);
-            var result = doReplace(raw);
+            var result = doReplace(raw, self.__skAnchorGid);
             cached = (result !== raw) ? result : null;
             return cached;
         }
@@ -412,6 +468,11 @@
         if (changed) {
             window.__skTargetGids = {};
             window.__skTargetCount = 0;
+            anchorGidForSlots = null;
+            anchorTimeForSlots = 0;
+            observedAnchorEvents = Object.create(null);
+            anchorSlots = Object.create(null);
+            renderedMode = Object.create(null);
             window.__skNextFallbackIdx = Object.keys(window.__skValveRank || {}).length;
         }
         var c = clearPartnerStore();
@@ -440,7 +501,10 @@
         var ours = window.__skOurEvents;
         if (!ours || !ours.length) return null;
         var src = null;
-        var entry = window.__skTargetGids && window.__skTargetGids[gid];
+        var mode = renderedMode[gid];
+        if (mode === 'native') return null;
+        var entry = mode === 'anchor' ? anchorSlots[gid] : window.__skTargetGids[gid];
+        if (mode === 'anchor' && !entry) return null;
         if (entry) {
             src = ours[entry.idx];
         } else if (eventObj) {
