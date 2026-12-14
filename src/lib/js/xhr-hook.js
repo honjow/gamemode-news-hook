@@ -17,7 +17,9 @@
     // refresh path. / 在 IIFE 末尾通过 window.__skParseRepo 暴露，
     // 供外部（如 Python 通过 CDP 推送新公告时）复用同一套过滤/构造流程。
     function parseRepoJSON(raw) {
-        if (!raw || raw.length === 0) return null;
+        if (!Array.isArray(raw) || raw.some(function(entry) {
+            return !entry || typeof entry !== 'object' || Array.isArray(entry);
+        })) return null;
         var channelOk = [];
         for (var i = 0; i < raw.length; i++) {
             var entry = raw[i];
@@ -59,7 +61,7 @@
                 }
             });
         }
-        return events.length > 0 ? events : null;
+        return events;
     }
 
     function refreshRepoAsync() {
@@ -71,19 +73,25 @@
             x.timeout = 10000;
             x.onload = function() {
                 if (x.status === 200) {
+                    if (window.__skGen !== GEN) return;
                     try {
                         var events = parseRepoJSON(JSON.parse(x.responseText));
-                        if (events && events.length > 0) {
+                        if (events !== null) {
                             applyNewEvents(events);
                             window.__skXhrLog.push('repo-refresh:' + events.length + ' events (via apply)');
+                            return;
                         }
                     } catch(e) {}
-                } else {
-                    mirrorIdx++;
-                    tryNext();
                 }
+                if (window.__skGen !== GEN) return;
+                mirrorIdx++;
+                tryNext();
             };
-            x.onerror = x.ontimeout = function() { mirrorIdx++; tryNext(); };
+            x.onerror = x.ontimeout = function() {
+                if (window.__skGen !== GEN) return;
+                mirrorIdx++;
+                tryNext();
+            };
             x.send();
         }
         tryNext();
@@ -103,12 +111,10 @@
         if (REPO_MIRRORS.length > 0) { refreshRepoAsync(); return; }
     }
 
-    var initEvents = parseRepoJSON(PREFETCHED_EVENTS);
-    if (!initEvents || initEvents.length === 0)
-        return JSON.stringify({error: 'failed to fetch our events'});
-
+    var initEvents = parseRepoJSON(PREFETCHED_EVENTS) || [];
+    var hadEvents = !!(window.__skOurEvents && window.__skOurEvents.length);
     window.__skOurEvents = initEvents;
-    window.__skOurTitle = initEvents[0].event_name;
+    window.__skOurTitle = initEvents.length ? initEvents[0].event_name : '';
     window.__skLastRefresh = Date.now();
 
     // Preserve the truly original XHR natives from the very first injection;
@@ -134,13 +140,17 @@
     window.__skValveRank = {};
     window.__skNextFallbackIdx = 0;
 
-    (function prefetchValveEventsAsync() {
+    var GEN = (window.__skGen || 0) + 1;
+    window.__skGen = GEN;
+
+    function prefetchValveEventsAsync() {
         var screenGids = [];
         var screenSeen = {};
         var tagSets = ['&require_tags=patchnotes', '&require_tags=patchnotes,stablechannel'];
         var pending = tagSets.length;
 
         function onAllDone() {
+            if (window.__skGen !== GEN || !window.__skOurEvents.length) return;
             screenGids.sort(function(a, b) { return b.time - a.time; });
             for (var si = 0; si < screenGids.length; si++) {
                 window.__skValveRank[screenGids[si].gid] = si;
@@ -170,7 +180,7 @@
         for (var ti = 0; ti < tagSets.length; ti++) {
             try {
                 var xv = new XMLHttpRequest();
-                xv.open('GET',
+                origOpen.call(xv, 'GET',
                     'https://store.steampowered.com/events/ajaxgetadjacentpartnerevents/'
                     + '?appid=' + TARGET_APPID
                     + '&count_before=0&count_after=1&lang_list=' + LANG_LIST
@@ -180,20 +190,17 @@
                 xv.timeout = 8000;
                 xv.onload = (function(req) { return function() { handleResponse(req); }; })(xv);
                 xv.onerror = xv.ontimeout = (function(req) { return function() { handleResponse(req); }; })(xv);
-                xv.send();
+                origSend.call(xv);
             } catch(e) {
                 if (--pending <= 0) onAllDone();
             }
         }
-    })();
+    }
+    if (initEvents.length) prefetchValveEventsAsync();
 
     window.__skTargetGids = {};
     window.__skTargetCount = 0;
     window.__skOrderLocked = false;
-
-    // Generation mechanism: invalidate stale hooks / 代际标记：使旧钩子失效，避免重复叠加
-    var GEN = Date.now();
-    window.__skGen = GEN;
 
     // open override: tag matching requests / 重写 open：标记需拦截的请求
     XMLHttpRequest.prototype.open = function(method, url) {
@@ -215,7 +222,7 @@
         try {
             var orig = JSON.parse(rawText);
             var ours = window.__skOurEvents;
-            if (!orig.events || !ours) return rawText;
+            if (window.__skGen !== GEN || !orig.events || !ours || !ours.length) return rawText;
 
             // Build set of ours indices already assigned in this response
             var usedIdx = {};
@@ -306,6 +313,7 @@
 
         this.__skTarget = false;
         refreshEvents();
+        if (!window.__skOurEvents.length) return origSend.apply(this, arguments);
 
         var self = this;
         var cached = null;
@@ -393,12 +401,14 @@
     // 就地应用一组新公告：替换 __skOurEvents、按需重置映射、清 MobX 缓存、
     // 修补已渲染的 React fiber。XHR 内刷新与 Python 守护推送共用此函数。
     function applyNewEvents(newOurs) {
-        if (!newOurs || !newOurs.length) return 0;
+        if (window.__skGen !== GEN || !Array.isArray(newOurs)) return 0;
         var prev = window.__skOurEvents || [];
+        if (!prev.length && !newOurs.length) return 0;
         var changed = newOurs.length !== prev.length
-            || (prev[0] && newOurs[0].event_name !== prev[0].event_name);
+            || (prev[0] && newOurs[0] && newOurs[0].event_name !== prev[0].event_name);
         window.__skOurEvents = newOurs;
-        window.__skOurTitle = newOurs[0].event_name;
+        window.__skOurTitle = newOurs.length ? newOurs[0].event_name : '';
+        if (!prev.length && newOurs.length) prefetchValveEventsAsync();
         if (changed) {
             window.__skTargetGids = {};
             window.__skTargetCount = 0;
@@ -412,7 +422,7 @@
         return newOurs.length;
     }
 
-    var storeCleared = clearPartnerStore();
+    var storeCleared = (hadEvents || initEvents.length) ? clearPartnerStore() : 0;
     window.__skXhrLog.push('store:cleared ' + storeCleared + ' cached entries');
 
     // Patch stale event data already rendered in BigPicture's React tree.
@@ -573,6 +583,7 @@
         patchStaleBBCode();
         var bpObs = new MutationObserver(function() {
             if (window.__skGen !== GEN) { bpObs.disconnect(); return; }
+            if (!window.__skOurEvents.length) return;
             scheduleBPPatch();
             scheduleBBCodePatch();
         });
@@ -589,7 +600,7 @@
         ok: true,
         version: VERSION,
         events: initEvents.length,
-        title: initEvents[0].event_name,
+        title: window.__skOurTitle,
         storeCleared: storeCleared,
         bpPatched: bpPatched
     });

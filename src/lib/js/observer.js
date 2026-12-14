@@ -6,6 +6,7 @@
     var patchedCount = 0;
 
     function patchDOM() {
+        if (!window.__skOurEvents || !window.__skOurEvents.length) return;
         var tw = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
         while (tw.nextNode()) {
             var txt = tw.currentNode.textContent;

@@ -170,52 +170,37 @@ def apply_detected_language(cfg, sjc_path):
     log.info("lang_list=%s (lang=%s)", cfg["lang_list"], lang_name)
 
 
-_repo_etags = {}
+_repo_cache = {}  # URL -> (ETag, validated body)
 
 
 def fetch_repo_announcements(cfg):
-    """Fetch announcements.json from repo mirrors. Returns raw JSON list,
-    or None when an ETag-aware mirror reports 304 Not Modified.
-    JS side handles filtering and event construction.
-    从公告镜像拉取 announcements.json；任一镜像返回 304 时返回 None 表示未变化。"""
+    """Return a validated feed (possibly empty), or None on total failure."""
     for url in cfg.get("repo_mirrors", []):
+        cached = _repo_cache.get(url)
         try:
             req = urllib.request.Request(url)
-            cached_etag = _repo_etags.get(url)
-            if cached_etag:
-                req.add_header("If-None-Match", cached_etag)
+            if cached and cached[0]:
+                req.add_header("If-None-Match", cached[0])
             with urllib.request.urlopen(req, timeout=15) as resp:
-                new_etag = resp.headers.get("ETag")
-                if new_etag:
-                    _repo_etags[url] = new_etag
                 raw = json.loads(resp.read().decode("utf-8"))
+                if not isinstance(raw, list) or any(not isinstance(entry, dict) for entry in raw):
+                    raise ValueError("expected an array of announcement objects")
+                _repo_cache[url] = (resp.headers.get("ETag"), raw)
                 log.info("Fetched announcements from %s: %d entries", url, len(raw))
                 return raw
         except urllib.error.HTTPError as e:
-            if e.code == 304:
-                log.debug("Repo not modified (ETag) from %s", url)
-                return None
+            if e.code == 304 and cached and cached[0]:
+                log.debug("Using validated cached announcements from %s", url)
+                return cached[1]
             log.warning("Mirror failed %s: HTTP %d", url, e.code)
         except Exception as e:
             log.warning("Mirror failed %s: %s", url, e)
     log.error("All repo mirrors failed")
-    return []
+    return None
 
 
-# JS expression yielding a deterministic signature of __skOurEvents so we can
-# cheaply detect in-page refreshes (e.g. triggered by user "Check for updates")
-# and propagate the result to the BigPicture context.
-# 计算 __skOurEvents 的签名表达式，用于廉价检测页内刷新（如用户手动检查更新），
-# 进而把新数据同步到 BigPicture 上下文。
-SJC_SIGNATURE_JS = (
-    "(function(){"
-    "var e=window.__skOurEvents||[];"
-    "if(!e.length)return '';"
-    "return e.length+':'+e.map(function(x){"
-    "return (x.event_name||'')+'|'+((x.announcement_body&&x.announcement_body.body)||'').length;"
-    "}).join(';');"
-    "})()"
-)
+# Exact event comparison also detects empty feeds and same-length text edits.
+SJC_SIGNATURE_JS = "JSON.stringify(window.__skOurEvents || [])"
 
 
 def _apply_events_via_cdp(cfg, ws_path, events):
@@ -250,8 +235,8 @@ def _apply_raw_via_cdp(cfg, ws_path, raw):
         "if(typeof window.__skParseRepo!=='function'||typeof window.__skApply!=='function')"
         "return JSON.stringify({error:'no apply api'});"
         "var events=window.__skParseRepo(" + raw_json + ");"
-        "if(!events||!events.length)"
-        "return JSON.stringify({applied:0,reason:'parse-empty'});"
+        "if(!Array.isArray(events))"
+        "return JSON.stringify({applied:0,reason:'invalid-feed'});"
         "window.__skApply(events);"
         "return JSON.stringify({applied:events.length});"
         "})()"
@@ -290,7 +275,7 @@ def propagate_sjc_to_bp(cfg, sjc_path, bp_path):
         ours_json = cef.evaluate(ws, "JSON.stringify(window.__skOurEvents || [])")
     finally:
         ws.close()
-    if not ours_json or ours_json == "[]":
+    if not ours_json:
         return None
     js = (
         "(function(){"
@@ -409,14 +394,14 @@ def monitor_cef(cfg, sjc_path, bp_path):
         # refresh), propagate the same data to BigPicture so visible cards update.
         # 桥接：若 SJC 的 __skOurEvents 变了（如用户触发的检查更新），
         # 把同样的数据同步到 BigPicture，刷新可见卡片。
-        if sig and last_sjc_signature is not None and sig != last_sjc_signature:
+        if sig is not None and last_sjc_signature is not None and sig != last_sjc_signature:
             log.info("SJC events updated, propagating to BigPicture")
             try:
                 res = propagate_sjc_to_bp(cfg, sjc_path, bp_path)
                 log.info("BP propagate result: %s", res)
             except Exception as e:
                 log.warning("Propagate to BP failed: %s", e)
-        if sig:
+        if sig is not None:
             last_sjc_signature = sig
 
         # Periodic background fetch — covers cases where the user never visits
@@ -427,8 +412,8 @@ def monitor_cef(cfg, sjc_path, bp_path):
             try:
                 raw = fetch_repo_announcements(cfg)
                 if raw is None:
-                    log.debug("Repo refresh: not modified")
-                elif raw and raw != cfg.get("prefetched_events"):
+                    log.debug("Repo refresh: no valid response; preserving current announcements")
+                elif raw != cfg.get("prefetched_events"):
                     log.info("Repo refresh: content changed (%d entries), pushing", len(raw))
                     cfg["prefetched_events"] = raw
                     push_repo_to_both(cfg, sjc_path, bp_path, raw)
@@ -475,7 +460,8 @@ def main():
             apply_detected_language(cfg, sjc_path)
         cfg["current_branch"] = detect_os_branch(cfg, sjc_path)
         raw = fetch_repo_announcements(cfg)
-        cfg["prefetched_events"] = raw if raw else []
+        if raw is not None:
+            cfg["prefetched_events"] = raw
         inject(cfg, sjc_path, bp_path, navigate=True)
         log.info("Done.")
         return
@@ -493,7 +479,8 @@ def main():
             apply_detected_language(cfg, sjc_path)
         cfg["current_branch"] = detect_os_branch(cfg, sjc_path)
         raw = fetch_repo_announcements(cfg)
-        cfg["prefetched_events"] = raw if raw else []
+        if raw is not None:
+            cfg["prefetched_events"] = raw
 
         try:
             inject(cfg, sjc_path, bp_path)
